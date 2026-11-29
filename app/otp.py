@@ -29,6 +29,9 @@ Safety limits, in both modes:
   * At most MAX_CODES_PER_WINDOW codes per person per WINDOW_MINUTES, which also
     stops anyone from running up the WhatsApp bill.
   * Asking for a new code cancels the older one.
+  * A second code is not sent within RESEND_GAP_SECONDS of the first (real delivery only): email and WhatsApp can
+    take a moment, and every extra code cancels the one still on its way. Taps that arrive at the same moment are
+    handled one at a time, so the limits above cannot be slipped past by a burst of taps.
 """
 import hashlib
 import hmac
@@ -37,6 +40,7 @@ import os
 import random
 import re
 import secrets
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -47,6 +51,11 @@ OTP_EXPIRE_MINUTES = 5
 MAX_WRONG_TRIES = 5
 MAX_CODES_PER_WINDOW = 5
 WINDOW_MINUTES = 10
+DEFAULT_RESEND_GAP_SECONDS = 25
+
+# Code requests are handled one at a time (one server process): the "how many codes lately" check and the
+# saving of the new code must not be interleaved by taps arriving together.
+_CREATE_LOCK = threading.Lock()
 
 
 class OtpSendError(Exception):
@@ -55,6 +64,13 @@ class OtpSendError(Exception):
 
 class OtpTooManyRequests(Exception):
     """Too many codes asked for in a short time."""
+
+
+class OtpTooSoon(OtpTooManyRequests):
+    """A code was sent a moment ago and is probably still on its way."""
+    def __init__(self, wait_seconds: int):
+        super().__init__(wait_seconds)
+        self.wait_seconds = max(1, int(wait_seconds))
 
 
 def otp_length() -> int:
@@ -92,6 +108,15 @@ def where_text(user) -> str:
     tail = "".join(ch for ch in (user.mobile or "") if ch.isdigit())[-4:]
     channel = " on WhatsApp" if prov == "fast2sms" else ""
     return channel + (f" to your number ending {tail}" if tail else " to your registered number")
+
+
+def resend_gap_seconds() -> int:
+    """Seconds that must pass before another code is sent while an earlier one is still unused. Dev mode (code
+    printed in the log) has no delay to wait for, so no gap there. OTP_RESEND_GAP_SECONDS overrides it."""
+    raw = os.environ.get("OTP_RESEND_GAP_SECONDS", "").strip()
+    if raw.isdigit():
+        return min(int(raw), 300)
+    return 0 if provider() in ("", "dev") else DEFAULT_RESEND_GAP_SECONDS
 
 
 def delivery_note() -> str:
@@ -221,39 +246,59 @@ def send_otp_sms(mobile: str, code: str):
     print(f"\n[DEV MODE] OTP for {mobile}: {code}  (not sent to anyone; set OTP_PROVIDER to send for real)\n")
 
 
+def _naive_utc(dt):
+    """A stored time as a plain UTC datetime (the database may hand it back with or without a zone)."""
+    if dt is None:
+        return None
+    return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo else dt
+
+
 def create_otp_for_user(db: Session, user: "models.User") -> str:
     """Starts a login attempt: sends a code and returns the opaque otp_token.
-    Raises OtpTooManyRequests or OtpSendError (nothing is left half-done in either case)."""
-    username, mobile = user.username, user.mobile
+    Raises OtpTooSoon / OtpTooManyRequests or OtpSendError (nothing is left half-done in any case)."""
+    username, mobile, email = user.username, user.mobile, user.email
     prov = provider()
     if prov not in KNOWN_PROVIDERS:               # a typo must never quietly fall back to printing codes in the log
         raise OtpSendError(f"OTP_PROVIDER has an unknown value ({prov!r}); use gmail, fast2sms or leave it unset.")
-    now = datetime.now(timezone.utc)
-    window_start = now - timedelta(minutes=WINDOW_MINUTES)
-    recent = (db.query(models.OtpCode)
-              .filter(models.OtpCode.username == username, models.OtpCode.created_at >= window_start.replace(tzinfo=None))
-              .count())
-    if recent >= MAX_CODES_PER_WINDOW:
-        raise OtpTooManyRequests()
-
     dev = prov in ("", "dev")
-    token = secrets.token_urlsafe(24)
-    if prov == "fast2sms":
-        stored = ""                                # Fast2SMS holds the code, not us
-        _fast2sms_send(mobile)                     # raises OtpSendError -> nothing stored, nothing cancelled
-    elif prov == "gmail":
-        code = generate_otp()
-        _send_email_code(user.email, code)         # raises OtpSendError -> nothing stored, nothing cancelled
-        stored = _hash_code(code)                  # only a hash is kept
-    else:
-        code = stored = generate_otp()             # dev mode: plain code, printed below
+    gap = resend_gap_seconds()
 
-    # A new code cancels any older unused one for this person.
-    for old in db.query(models.OtpCode).filter(models.OtpCode.username == username, models.OtpCode.consumed == False).all():  # noqa: E712
-        old.consumed = True
-    db.add(models.OtpCode(token=token, username=username, code=stored,
-                          expires_at=now + timedelta(minutes=OTP_EXPIRE_MINUTES)))
-    db.commit()
+    with _CREATE_LOCK:                             # one request at a time, so a burst of taps cannot beat the limits
+        now = datetime.now(timezone.utc)
+        now_naive = now.replace(tzinfo=None)
+        window_start = now_naive - timedelta(minutes=WINDOW_MINUTES)
+        recent = (db.query(models.OtpCode)
+                  .filter(models.OtpCode.username == username, models.OtpCode.created_at >= window_start)
+                  .count())
+        if recent >= MAX_CODES_PER_WINDOW:
+            raise OtpTooManyRequests()
+
+        if gap:
+            latest = (db.query(models.OtpCode).filter(models.OtpCode.username == username)
+                      .order_by(models.OtpCode.id.desc()).first())
+            if (latest is not None and not latest.consumed and (latest.attempts or 0) < MAX_WRONG_TRIES
+                    and now < latest.expires_at.replace(tzinfo=timezone.utc)):
+                age = (now_naive - _naive_utc(latest.created_at)).total_seconds()
+                if 0 <= age < gap:                 # the earlier code is still unused and probably still on its way
+                    raise OtpTooSoon(gap - age)
+
+        token = secrets.token_urlsafe(24)
+        if prov == "fast2sms":
+            stored = ""                            # Fast2SMS holds the code, not us
+            _fast2sms_send(mobile)                 # raises OtpSendError -> nothing stored, nothing cancelled
+        elif prov == "gmail":
+            code = generate_otp()
+            _send_email_code(email, code)          # raises OtpSendError -> nothing stored, nothing cancelled
+            stored = _hash_code(code)              # only a hash is kept
+        else:
+            code = stored = generate_otp()         # dev mode: plain code, printed below
+
+        # A new code cancels any older unused one for this person.
+        for old in db.query(models.OtpCode).filter(models.OtpCode.username == username, models.OtpCode.consumed == False).all():  # noqa: E712
+            old.consumed = True
+        db.add(models.OtpCode(token=token, username=username, code=stored,
+                              expires_at=now + timedelta(minutes=OTP_EXPIRE_MINUTES)))
+        db.commit()
     if dev:
         send_otp_sms(mobile, code)
     return token

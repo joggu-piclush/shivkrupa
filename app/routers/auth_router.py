@@ -23,6 +23,11 @@ def _start_code(db: Session, user: models.User) -> str:
     """Sends a code, turning the OTP module's problems into clear messages for the login screen."""
     try:
         return otp.create_otp_for_user(db, user)
+    except otp.OtpTooSoon as e:
+        raise HTTPException(
+            status_code=429,
+            detail=(f"A code was sent a moment ago and may still be on its way. Please wait about {e.wait_seconds} "
+                    "seconds and check your Spam folder too. If it still has not come, tap Resend Code."))
     except otp.OtpTooManyRequests:
         raise HTTPException(status_code=429, detail="Too many codes requested. Please wait a few minutes and try again.")
     except otp.OtpSendError as e:

@@ -230,6 +230,7 @@
   .m-row-actions{display:flex; gap:4px; flex:none;}
   .m-stepper-card{border:1px solid var(--line); border-radius:14px; padding:20px; background:var(--paper-raised); margin-bottom:18px;}
   .m-btn-primary{display:block; width:100%; margin-top:16px; padding:12px; border:none; border-radius:10px; background:var(--clay); color:#fff; font-family:var(--font-ui); font-weight:600; font-size:13.5px; cursor:pointer;}
+  .m-btn-secondary:disabled, #desktop-resend-btn:disabled{opacity:.55; cursor:not-allowed;}
   .m-btn-secondary{display:block; width:100%; margin-top:10px; padding:10px; border:1px solid var(--line); border-radius:10px; background:var(--paper-raised); color:var(--ink); font-family:var(--font-ui); font-weight:600; font-size:12.5px; cursor:pointer;}
 
   /* ---------- Phone filter panel (the desktop filter bar is not shown on a phone) ---------- */
@@ -374,7 +375,7 @@
         </div>
         <div class="auth-error" id="desktop-otp-error" style="text-align:center;"></div>
         <button class="btn primary" style="width:100%; padding:11px;" onclick="attemptVerifyOtp('desktop')">Verify & Continue</button>
-        <button class="btn ghost" style="width:100%; padding:9px; margin-top:8px;" onclick="resendOtp('desktop')">Resend Code</button>
+        <button class="btn ghost" id="desktop-resend-btn" style="width:100%; padding:9px; margin-top:8px;" onclick="resendOtp('desktop')">Resend Code</button>
         <div class="auth-hint" id="desktop-otp-hint"></div>
       </div>
 
@@ -645,7 +646,7 @@
           </div>
           <div class="auth-error" id="mobile-otp-error" style="text-align:center;"></div>
           <button class="m-btn-primary" onclick="attemptVerifyOtp('mobile')">Verify & Continue</button>
-          <button class="m-btn-secondary" onclick="resendOtp('mobile')">Resend Code</button>
+          <button class="m-btn-secondary" id="mobile-resend-btn" onclick="resendOtp('mobile')">Resend Code</button>
           <div class="auth-hint" id="mobile-otp-hint"></div>
         </div>
 
@@ -1066,18 +1067,52 @@
   // AUTH + OTP -- real calls to /auth/login and /auth/verify-otp
   // =========================================================================
   var pendingOtpToken = {desktop: null, mobile: null};
+  var loginBusy = {desktop: false, mobile: false};
+  var resendTimer = {desktop: null, mobile: null};
+  var RESEND_WAIT_SECONDS = 60;   // email can take a moment, and every extra code cancels the one still on its way
 
   async function attemptLogin(context){
+    if (loginBusy[context]) return;            // a second tap while the code is being sent would send a second code
     var id = document.getElementById(context + '-login-id').value.trim();
     var pass = document.getElementById(context + '-login-password').value;
     var errorEl = document.getElementById(context + '-login-error');
+    var btn = document.querySelector('[onclick="attemptLogin(\'' + context + '\')"]');
+    var btnLabel = btn ? btn.textContent : '';
     errorEl.textContent = '';
+    loginBusy[context] = true;
+    if (btn){ btn.disabled = true; btn.textContent = 'Sending code...'; }
     try {
       var data = await apiRequest('POST', '/auth/login', {username: id, password: pass});
       pendingOtpToken[context] = data.otp_token;
       showOtpScreen(context, data);
     } catch (e) {
       errorEl.textContent = e.message;
+    } finally {
+      loginBusy[context] = false;
+      if (btn){ btn.disabled = false; btn.textContent = btnLabel; }
+    }
+  }
+
+  // The Resend button waits a minute after every code, with a countdown, so repeated taps cannot cancel a code
+  // that is still on its way. It comes back on its own.
+  function startResendWait(context, seconds){
+    var btn = document.getElementById(context + '-resend-btn');
+    if (!btn) return;
+    if (resendTimer[context]){ clearInterval(resendTimer[context]); resendTimer[context] = null; }
+    var left = Math.max(0, Math.round(seconds));
+    function paint(){
+      if (left > 0){
+        btn.disabled = true;
+        btn.textContent = 'Resend Code (' + left + 's)';
+      } else {
+        btn.disabled = false;
+        btn.textContent = 'Resend Code';
+        if (resendTimer[context]){ clearInterval(resendTimer[context]); resendTimer[context] = null; }
+      }
+    }
+    paint();
+    if (left > 0){
+      resendTimer[context] = setInterval(function(){ left -= 1; paint(); }, 1000);
     }
   }
 
@@ -1088,7 +1123,8 @@
     // and how many digits it has, so the screen shows the right number of boxes.
     var sub = document.querySelector('#' + context + '-otp-screen .auth-brand .sub');
     if (sub && data && data.message) sub.textContent = data.message;
-    document.getElementById(context + '-otp-hint').textContent = 'Didn\'t get it? Tap Resend Code.';
+    document.getElementById(context + '-otp-hint').textContent = 'The code can take up to a minute to arrive. Check your Spam folder too. Tap Resend Code only if it has not come after a minute.';
+    startResendWait(context, RESEND_WAIT_SECONDS);
     buildOtpBoxes(context, (data && data.otp_length) || 4);
     clearOtpBoxes(context);
     var firstBox = document.querySelector('#' + context + '-otp-boxes .otp-box');
@@ -1157,6 +1193,9 @@
 
   async function resendOtp(context){
     var errorEl = document.getElementById(context + '-otp-error');
+    var btn = document.getElementById(context + '-resend-btn');
+    if (btn && btn.disabled) return;            // still waiting, or a resend is already on its way
+    if (btn){ btn.disabled = true; btn.textContent = 'Sending...'; }
     try {
       var data = await apiRequest('POST', '/auth/resend-otp', {otp_token: pendingOtpToken[context]});
       pendingOtpToken[context] = data.otp_token;
@@ -1164,10 +1203,13 @@
       errorEl.textContent = '';
       var sub2 = document.querySelector('#' + context + '-otp-screen .auth-brand .sub');
       if (sub2 && data.message) sub2.textContent = data.message;
-      document.getElementById(context + '-otp-hint').textContent = 'Use the newest code only.';
+      document.getElementById(context + '-otp-hint').textContent = 'A new code was sent. Use the newest code only - the earlier ones no longer work. It can take up to a minute; check Spam too.';
       buildOtpBoxes(context, data.otp_length || 4);
+      startResendWait(context, RESEND_WAIT_SECONDS);
     } catch (e) {
       errorEl.textContent = e.message;
+      // Whatever went wrong, make the person wait a little before trying again (a longer wait if the server said "too many").
+      startResendWait(context, /too many/i.test(e.message) ? RESEND_WAIT_SECONDS : 15);
     }
   }
 
