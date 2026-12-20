@@ -47,7 +47,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 from . import models
 
-OTP_EXPIRE_MINUTES = 5
+OTP_EXPIRE_MINUTES = 10                      # email can arrive late; 5 minutes expired codes before they were read
 MAX_WRONG_TRIES = 5
 MAX_CODES_PER_WINDOW = 5
 WINDOW_MINUTES = 10

@@ -1123,7 +1123,7 @@
     // and how many digits it has, so the screen shows the right number of boxes.
     var sub = document.querySelector('#' + context + '-otp-screen .auth-brand .sub');
     if (sub && data && data.message) sub.textContent = data.message;
-    document.getElementById(context + '-otp-hint').textContent = 'The code can take up to a minute to arrive. Check your Spam folder too. Tap Resend Code only if it has not come after a minute.';
+    document.getElementById(context + '-otp-hint').textContent = 'The code can take a few minutes to arrive and works for 10 minutes. Check your Spam folder too. Resending cancels the earlier code, so give it a couple of minutes first.';
     startResendWait(context, RESEND_WAIT_SECONDS);
     buildOtpBoxes(context, (data && data.otp_length) || 4);
     clearOtpBoxes(context);
@@ -1203,7 +1203,7 @@
       errorEl.textContent = '';
       var sub2 = document.querySelector('#' + context + '-otp-screen .auth-brand .sub');
       if (sub2 && data.message) sub2.textContent = data.message;
-      document.getElementById(context + '-otp-hint').textContent = 'A new code was sent. Use the newest code only - the earlier ones no longer work. It can take up to a minute; check Spam too.';
+      document.getElementById(context + '-otp-hint').textContent = 'A new code was sent. Use the newest code only - the earlier ones no longer work. It can take a few minutes to arrive and works for 10 minutes; check Spam too.';
       buildOtpBoxes(context, data.otp_length || 4);
       startResendWait(context, RESEND_WAIT_SECONDS);
     } catch (e) {
